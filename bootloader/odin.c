@@ -2024,8 +2024,13 @@ static void odin_session_loop(void)
 			continue;
 		}
 
-		if (!session_active ||
-		    ((unsigned)r < ODIN_PKT_SIZE && odin_at_len == 0 && r >= 2 &&
+		if ((!session_active &&
+		     ((unsigned)r < ODIN_PKT_SIZE ||
+		      (odin_at_len == 0 && r >= 2 &&
+		       (odin_pkt_buf[0] == 'A' || odin_pkt_buf[0] == 'a') &&
+		       (odin_pkt_buf[1] == 'T' || odin_pkt_buf[1] == 't')))) ||
+		    (session_active && (unsigned)r < ODIN_PKT_SIZE &&
+		     odin_at_len == 0 && r >= 2 &&
 		     (odin_pkt_buf[0] == 'A' || odin_pkt_buf[0] == 'a') &&
 		     (odin_pkt_buf[1] == 'T' || odin_pkt_buf[1] == 't'))) {
 			session_active = 0;
