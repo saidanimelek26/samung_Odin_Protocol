@@ -48,8 +48,8 @@
 #define ODIN_MAX_USB_BULK           (16U * 1024U)
 #define ODIN_PKT_SIZE               1024U
 #define ODIN_PIT_MAGIC              0x12349876U
-#define ODIN_PIT_MAX_SIZE           (16U * 1024U)
-#define ODIN_PIT_MAX_ENTRIES        120U
+#define ODIN_PIT_MAX_SIZE		0x6000U
+#define ODIN_PIT_MAX_ENTRIES	185U
 #define ODIN_PIT_CHUNK_SIZE         500U
 #define ODIN_DEFAULT_PART_SIZE      0x20000U
 #define ODIN_PROTO_VERSION          0x00020000U
@@ -62,6 +62,12 @@
 #define ODIN_REQ_XMIT               0x66U
 #define ODIN_REQ_CLOSE              0x67U
 #define ODIN_RSP_ERR                0xFFFFFFFFU
+#define ODIN_REQ_DDP		0x6AU
+#define ODIN_DDP_SUB_SUPER_USED	0U
+#define ODIN_SEQ_SIZE_LIMIT	0x20000001U
+#define ODIN_BEGIN_RSP_FLAG	0x8000U
+#define ODIN_DEST0_TYPE_A	2U
+#define ODIN_DEST0_TYPE_B	8U
 
 #define ODIN_SESSION_BEGIN          0U
 #define ODIN_SESSION_DEV_TYPE       1U
@@ -79,11 +85,15 @@
 #define ODIN_XMIT_FLASH             0U
 #define ODIN_XMIT_PART              2U
 #define ODIN_XMIT_END               3U
+#define ODIN_XMIT_FLASH2		5U
+#define ODIN_XMIT_PART2		6U
+#define ODIN_XMIT_END2		7U
 
 #define ODIN_CLOSE_END              0U
 #define ODIN_CLOSE_REBOOT           1U
 #define ODIN_CLOSE_REBOOT_DL        2U
 #define ODIN_CLOSE_POWER_OFF        3U
+#define ODIN_CLOSE_DISCONNECT	4U
 
 #define ODIN_STATE_OFFLINE          0
 #define ODIN_STATE_ONLINE           1
@@ -229,6 +239,13 @@ struct odin_platform_ops {
 	void (*ui_status)(const char *status, const char *part, int pct, int is_err);
 	void (*ui_log)(const char *msg);
 	void (*ui_busy)(int busy);
+	int (*set_sales_code)(const char *code);
+	int (*ddp_target_data)(uint64_t *out);
+	int (*get_temp_mc)(void);
+	const char *(*get_provider)(void);
+	int (*sec_cmd)(const char *cmd, uint32_t len, char *reply, uint32_t reply_size);
+	int (*engmode_cmd)(const char *cmd, uint32_t len, char *reply, uint32_t reply_size);
+	int (*pit_raw_write)(const uint8_t *buf, uint32_t size);
 };
 
 #define ODIN_REBOOT_NORMAL          0
@@ -252,6 +269,13 @@ extern void Set_Clr_RTC_PDN1_bit13(bool flag) __attribute__((weak));
 extern void mtk_wdt_fastboot_set(int fastboot_en) __attribute__((weak));
 extern int get_bat_volt(int times) __attribute__((weak));
 extern unsigned get_unlocked_status(void) __attribute__((weak));
+extern int odin_plat_set_sales_code(const char *code) __attribute__((weak));
+extern int odin_plat_ddp_target_data(uint64_t *out) __attribute__((weak));
+extern int odin_plat_get_temp_mc(void) __attribute__((weak));
+extern const char *odin_plat_get_provider(void) __attribute__((weak));
+extern int odin_plat_sec_cmd(const char *cmd, uint32_t len, char *reply, uint32_t reply_size) __attribute__((weak));
+extern int odin_plat_engmode_cmd(const char *cmd, uint32_t len, char *reply, uint32_t reply_size) __attribute__((weak));
+extern int odin_plat_pit_raw_write(const uint8_t *buf, uint32_t size) __attribute__((weak));
 
 extern void novalk_odin_ui_show(void) __attribute__((weak));
 extern void novalk_odin_ui_usb(int online) __attribute__((weak));
@@ -293,6 +317,12 @@ static uint32_t odin_file_part_size = ODIN_DEFAULT_PART_SIZE;
 static uint32_t odin_seq_received;
 static uint64_t odin_total_bytes;
 static uint64_t odin_flashed_bytes;
+static uint32_t odin_xmit_mode;
+static uint32_t odin_last_error;
+static uint32_t odin_expected_part_id;
+static bool odin_expected_part_valid;
+static uint64_t odin_ddp_super_used;
+static char odin_sales_code_buf[4];
 static struct odin_flash_ctx odin_flash;
 
 static int odin_strcasecmp(const char *a, const char *b)
@@ -378,6 +408,8 @@ static const char *odin_get_serial(void)
 
 static const char *odin_get_sales_code(void)
 {
+	if (odin_sales_code_buf[0] != '\0')
+		return odin_sales_code_buf;
 #ifdef ODIN_STANDALONE
 	if (odin_ops && odin_ops->get_sales_code) {
 		const char *sc = odin_ops->get_sales_code();
@@ -409,6 +441,119 @@ static const char *odin_get_fw_ver(void)
 #endif
 }
 
+static const char *odin_get_provider_name(void)
+{
+#ifdef ODIN_STANDALONE
+	if (odin_ops && odin_ops->get_provider) {
+		const char *p = odin_ops->get_provider();
+
+		if (p && p[0] != '\0')
+			return p;
+	}
+#else
+	if (odin_plat_get_provider) {
+		const char *p = odin_plat_get_provider();
+
+		if (p && p[0] != '\0')
+			return p;
+	}
+#endif
+	return odin_get_sales_code();
+}
+
+static int odin_get_temp_c(void)
+{
+	int mc = -1;
+
+#ifdef ODIN_STANDALONE
+	if (odin_ops && odin_ops->get_temp_mc)
+		mc = odin_ops->get_temp_mc();
+#else
+	if (odin_plat_get_temp_mc)
+		mc = odin_plat_get_temp_mc();
+#endif
+	if (mc < 0)
+		return 30;
+	return mc / 1000;
+}
+
+static int odin_plat_set_sales_code_apply(const char *code)
+{
+#ifdef ODIN_STANDALONE
+	if (odin_ops && odin_ops->set_sales_code)
+		return odin_ops->set_sales_code(code);
+#else
+	if (odin_plat_set_sales_code)
+		return odin_plat_set_sales_code(code);
+#endif
+	return 0;
+}
+
+static int odin_plat_ddp_target(uint64_t *out)
+{
+#ifdef ODIN_STANDALONE
+	if (odin_ops && odin_ops->ddp_target_data)
+		return odin_ops->ddp_target_data(out);
+#else
+	if (odin_plat_ddp_target_data)
+		return odin_plat_ddp_target_data(out);
+#endif
+	return 0;
+}
+
+static bool odin_plat_has_sec_cmd(void)
+{
+#ifdef ODIN_STANDALONE
+	return odin_ops && odin_ops->sec_cmd;
+#else
+	return odin_plat_sec_cmd != NULL;
+#endif
+}
+
+static int odin_plat_sec_cmd_exec(const char *cmd, uint32_t len, char *reply, uint32_t reply_size)
+{
+#ifdef ODIN_STANDALONE
+	if (odin_ops && odin_ops->sec_cmd)
+		return odin_ops->sec_cmd(cmd, len, reply, reply_size);
+#else
+	if (odin_plat_sec_cmd)
+		return odin_plat_sec_cmd(cmd, len, reply, reply_size);
+#endif
+	return -1;
+}
+
+static bool odin_plat_has_engmode(void)
+{
+#ifdef ODIN_STANDALONE
+	return odin_ops && odin_ops->engmode_cmd;
+#else
+	return odin_plat_engmode_cmd != NULL;
+#endif
+}
+
+static int odin_plat_engmode_exec(const char *cmd, uint32_t len, char *reply, uint32_t reply_size)
+{
+#ifdef ODIN_STANDALONE
+	if (odin_ops && odin_ops->engmode_cmd)
+		return odin_ops->engmode_cmd(cmd, len, reply, reply_size);
+#else
+	if (odin_plat_engmode_cmd)
+		return odin_plat_engmode_cmd(cmd, len, reply, reply_size);
+#endif
+	return -1;
+}
+
+static int odin_plat_pit_raw_write_exec(const uint8_t *buf, uint32_t size)
+{
+#ifdef ODIN_STANDALONE
+	if (odin_ops && odin_ops->pit_raw_write)
+		return odin_ops->pit_raw_write(buf, size);
+#else
+	if (odin_plat_pit_raw_write)
+		return odin_plat_pit_raw_write(buf, size);
+#endif
+	return 0;
+}
 static void odin_ui_set(const char *status, const char *part, int pct, bool is_err)
 {
 #ifdef ODIN_STANDALONE
@@ -894,6 +1039,41 @@ static void odin_pit_ensure_loaded(void)
 	odin_pit_build_from_gpt();
 }
 
+static int odin_pit_persist(uint32_t size)
+{
+	uint32_t region = 0;
+	uint64_t off = 0, sz = 0;
+	uint32_t blksz;
+	uint32_t total;
+	uint32_t done = 0;
+
+	if (odin_plat_part_find_ci("pit", &region, &off, &sz) == 0 && sz > 0) {
+		if (size > sz)
+			size = (uint32_t)sz;
+		blksz = (uint32_t)odin_plat_blksz();
+		total = size;
+		if ((total % blksz) != 0 && total + (blksz - (total % blksz)) <= sz)
+			total += blksz - (total % blksz);
+		while (done < total) {
+			uint32_t chunk = total - done;
+			const uint8_t *src = odin_pit_buf + done;
+
+			if (chunk > blksz)
+				chunk = blksz;
+			if (chunk < blksz && done + blksz <= sz) {
+				memcpy(odin_carry_buf, src, chunk);
+				memset(odin_carry_buf + chunk, 0, blksz - chunk);
+				src = odin_carry_buf;
+				chunk = blksz;
+			}
+			if (odin_plat_write(region, off + done, src, chunk) < 0)
+				return -1;
+			done += chunk;
+		}
+		return 0;
+	}
+	return odin_plat_pit_raw_write_exec(odin_pit_buf, size);
+}
 static const struct odin_pit_entry *odin_pit_find_by_id(uint32_t part_id)
 {
 	const struct odin_pit_header *hdr;
@@ -1304,15 +1484,33 @@ static int odin_handle_xmit_end(const uint32_t *pkt)
 	char log_line[64];
 	int pct;
 
+	odin_last_error = 0;
+	if (dest > 1) {
+		odin_ui_set("Invalid transfer destination", NULL, 0, true);
+		odin_ui_log("ERR: invalid transfer destination");
+		return -1;
+	}
 	if (dest == 0) {
+		if (pkt[5] != ODIN_DEST0_TYPE_A && pkt[5] != ODIN_DEST0_TYPE_B) {
+			odin_ui_set("Invalid transfer destination type", NULL, 0, true);
+			odin_ui_log("ERR: invalid transfer destination type");
+			return -1;
+		}
 		part_id = pkt[6];
 		is_final = pkt[7];
 	} else {
 		part_id = pkt[8];
 		is_final = pkt[6];
 	}
+	if (odin_expected_part_valid && part_id != odin_expected_part_id) {
+		odin_ui_set("Wrong partition id", NULL, 0, true);
+		odin_ui_log("ERR: wrong partition id");
+		return -1;
+	}
+	odin_expected_part_id = part_id;
+	odin_expected_part_valid = is_final ? false : true;
 
-	if (actual_size > odin_seq_received || actual_size > odin_scratch_size) {
+	if (actual_size >= ODIN_SEQ_SIZE_LIMIT || actual_size > odin_seq_received || actual_size > odin_scratch_size) {
 		odin_ui_set("Invalid transfer size", NULL, 0, true);
 		odin_ui_log("ERR: invalid transfer size");
 		return -1;
@@ -1368,6 +1566,7 @@ static int odin_handle_xmit_end(const uint32_t *pkt)
 
 		if (rc < 0) {
 			odin_ui_set("Flash write error", disp_part, 0, true);
+			odin_last_error = (uint32_t)-5;
 			odin_ui_log("ERR: storage write failed");
 			odin_flash_reset();
 			return -1;
@@ -1377,6 +1576,7 @@ static int odin_handle_xmit_end(const uint32_t *pkt)
 	if (is_final) {
 		if (odin_stream_flush(&odin_flash) < 0) {
 			odin_ui_set("Flash flush error", disp_part, 0, true);
+			odin_last_error = (uint32_t)-6;
 			odin_ui_log("ERR: storage flush failed");
 			odin_flash_reset();
 			return -1;
@@ -1439,6 +1639,8 @@ static void odin_build_dvif_string(void)
 	const char *sn = odin_get_serial();
 	const char *sales = odin_get_sales_code();
 	const char *fw = odin_get_fw_ver();
+	const char *prov = odin_get_provider_name();
+	char capa_buf[16];
 
 #ifdef ODIN_STANDALONE
 	if (odin_ops && odin_ops->storage_user_bytes)
@@ -1451,10 +1653,12 @@ static void odin_build_dvif_string(void)
 #endif
 	if (capa_gb == 0)
 		capa_gb = 32;
+	snprintf(capa_buf, sizeof(capa_buf), "%llu", (unsigned long long)capa_gb);
 
 	snprintf(odin_dvif_buf, sizeof(odin_dvif_buf),
-		"@#MODEL=%s;UN=%s;CAPA=%llu;VENDOR=SAMSUNG;FWVER=%s;PRODUCT=%s;SALES=%s;VER=%s;DID=%s;TMU_TEMP=30;RAND=00000000000000000000000000000000@#",
-		model, sn, (unsigned long long)capa_gb, fw, model, sales, fw, sn);
+		"@#MODEL=%s;UN=%s;CAPA=%s;VENDOR=SAMSUNG;FWVER=%s;PRODUCT=%s;PROV=%s;SALES=%s;VER=%s;DID=%s;TMU_TEMP=%d;@#",
+		model, sn, capa_buf, fw, model, prov, sales, fw, sn,
+		odin_get_temp_c());
 }
 
 static int odin_at_send_partlist(void)
@@ -1708,20 +1912,98 @@ static void odin_handle_dvif(void)
 		odin_usb_write(odin_dvif_buf, (unsigned)len);
 }
 
+static int odin_handle_engmodes(uint32_t first_len)
+{
+	uint32_t len = first_len;
+	int started = 0;
+
+	if (!odin_plat_has_engmode())
+		return 0;
+	for (;;) {
+		int reply_len = odin_plat_engmode_exec((const char *)odin_pkt_buf, len,
+			odin_at_tx_buf, sizeof(odin_at_tx_buf));
+		int r;
+
+		if (reply_len > 0 &&
+		    odin_usb_write(odin_at_tx_buf, (unsigned)reply_len) < 0)
+			break;
+		memset(odin_pkt_buf, 0, sizeof(odin_pkt_buf));
+		r = odin_usb_read_short(odin_pkt_buf, ODIN_PKT_SIZE);
+		if (r <= 0)
+			break;
+		if (r >= 4 && memcmp(odin_pkt_buf, "ODIN", 4) == 0) {
+			memcpy(odin_tx_chunk, "LOKE", 4);
+			if (odin_usb_write(odin_tx_chunk, 4) < 0)
+				break;
+			odin_flash_reset();
+			odin_ui_log("ODIN -> LOKE");
+			started = 1;
+			break;
+		}
+		len = (uint32_t)r;
+	}
+	return started;
+}
+
+static int odin_handle_ddp(const uint32_t *pkt)
+{
+	uint64_t target;
+
+	if (pkt[1] != ODIN_DDP_SUB_SUPER_USED) {
+		odin_ui_log("[DDP] Unknown rqtData");
+		return odin_send_err(-1);
+	}
+	odin_ddp_super_used = (uint64_t)(int64_t)(int32_t)pkt[2];
+	if (odin_ddp_super_used == 0) {
+		odin_ui_log("Super.img is being downloaded by NEW odin");
+		return odin_send_rsp(ODIN_REQ_DDP, 0);
+	}
+	target = odin_ddp_super_used;
+	if (odin_plat_ddp_target(&target) < 0 || target < odin_ddp_super_used) {
+		odin_ui_log("[DDP] super_used_size check failed");
+		return odin_send_err(-1);
+	}
+	odin_ui_log("DDP super_used_size accepted");
+	return odin_send_rsp(ODIN_REQ_DDP, 0);
+}
 static int odin_handle_session(const uint32_t *pkt)
 {
 	uint32_t sub = pkt[1];
 
 	switch (sub) {
-		case ODIN_SESSION_BEGIN:
+		case ODIN_SESSION_BEGIN: {
+			uint32_t version = pkt[2];
+			uint32_t code;
+
 			odin_flash_reset();
 			odin_file_part_size = ODIN_DEFAULT_PART_SIZE;
 			odin_total_bytes = 0;
 			odin_flashed_bytes = 0;
 			odin_seq_received = 0;
-			odin_ui_log("SESSION BEGIN (v2.0)");
+			odin_xmit_mode = 0;
+			odin_last_error = 0;
+			odin_expected_part_valid = false;
+			odin_ddp_super_used = 0;
+			if ((int32_t)version < 0) {
+				odin_ui_log("ODIN Protocol version error!");
+				odin_ui_set("Protocol version error", "", 0, true);
+				return odin_send_err(-1);
+			}
+			if (version == 0)
+				code = ODIN_DEFAULT_PART_SIZE;
+			else if (version == 1)
+				code = 0x10000U;
+			else if (version == 2)
+				code = ODIN_DEFAULT_PART_SIZE;
+			else
+				code = 0x30000U;
+#ifndef ODIN_STANDALONE
+			set_env("odin_download", "1");
+#endif
+			odin_ui_log("SESSION BEGIN");
 			odin_ui_set("Session started", "", 0, false);
-			return odin_send_rsp(ODIN_REQ_SESSION, ODIN_PROTO_VERSION);
+			return odin_send_rsp(ODIN_REQ_SESSION, code | ODIN_BEGIN_RSP_FLAG);
+		}
 
 		case ODIN_SESSION_DEV_TYPE:
 			return odin_send_rsp(ODIN_REQ_SESSION, ODIN_DEVICE_TYPE_MMC);
@@ -1751,10 +2033,22 @@ static int odin_handle_session(const uint32_t *pkt)
 			odin_ui_set("Userdata erased", "userdata", 100, false);
 			return odin_send_rsp(ODIN_REQ_SESSION, 0);
 
-		case ODIN_SESSION_TFLASH:
-		case ODIN_SESSION_SALES:
-		default:
+		case ODIN_SESSION_SALES: {
+			char code[4];
+
+			code[0] = (char)(pkt[2] & 0xFFU);
+			code[1] = (char)(pkt[3] & 0xFFU);
+			code[2] = (char)(pkt[4] & 0xFFU);
+			code[3] = '\0';
+			memcpy(odin_sales_code_buf, code, sizeof(code));
+			odin_plat_set_sales_code_apply(code);
+			odin_ui_log("SESSION SALES");
 			return odin_send_rsp(ODIN_REQ_SESSION, 0);
+		}
+
+		default:
+			odin_ui_log("SESSION unknown subcommand");
+			return 0;
 	}
 }
 
@@ -1779,34 +2073,58 @@ static int odin_handle_pit(const uint32_t *pkt)
 			if (odin_pit_mode == 0) {
 				uint32_t sz = pkt[2];
 
-				if (sz == 0 || sz > ODIN_PIT_MAX_SIZE)
+				if (sz == 0 || sz > ODIN_PIT_MAX_SIZE) {
+					odin_ui_log("Invalid Size : PIT");
 					return odin_send_err(-1);
+				}
 				if (odin_send_rsp(ODIN_REQ_PIT, 0) < 0)
 					return -1;
+				memset(odin_pit_buf, 0, sizeof(odin_pit_buf));
 				if (odin_usb_read_exact(odin_pit_buf, sz) != (int)sz)
 					return -1;
 				odin_pit_size = sz;
 				return odin_send_rsp(ODIN_REQ_PIT, 0);
 			} else {
 				uint32_t idx = pkt[2];
-				uint32_t off = idx * ODIN_PIT_CHUNK_SIZE;
 				uint32_t chunk = 0;
 
-				if (off < odin_pit_size) {
-					chunk = odin_pit_size - off;
+				if (idx <= 49U &&
+				    (uint64_t)idx * ODIN_PIT_CHUNK_SIZE < ODIN_PIT_MAX_SIZE) {
+					uint32_t off = idx * ODIN_PIT_CHUNK_SIZE;
+
+					chunk = ODIN_PIT_MAX_SIZE - off;
 					if (chunk > ODIN_PIT_CHUNK_SIZE)
 						chunk = ODIN_PIT_CHUNK_SIZE;
+					if (off < odin_pit_size && odin_pit_size - off < chunk)
+						chunk = odin_pit_size - off;
 					memcpy(odin_tx_chunk, odin_pit_buf + off, chunk);
 					return odin_usb_write(odin_tx_chunk, chunk);
 				}
-				return odin_send_err(-1);
+				odin_ui_log("Invalid count: PIT");
+				return 0;
 			}
 
 		case ODIN_PIT_END:
 			if (odin_pit_mode == 0) {
 				uint32_t valid_sz = 0;
-				if (!odin_pit_validate(odin_pit_buf, odin_pit_size, &valid_sz)) {
+				uint32_t end_size = pkt[2];
+
+				if (end_size == 0 || end_size > ODIN_PIT_MAX_SIZE ||
+				    end_size > odin_pit_size) {
 					odin_ui_set("Invalid PIT file", "pit", 0, true);
+					odin_ui_log("Invalid Size : PIT");
+					return odin_send_err(-1);
+				}
+				if (!odin_pit_validate(odin_pit_buf, end_size, &valid_sz)) {
+					odin_ui_set("Invalid PIT file", "pit", 0, true);
+					return odin_send_err(-1);
+				}
+				if (odin_pit_persist(valid_sz) < 0) {
+					odin_ui_set("PIT flash write failure", "pit", 0, true);
+					odin_ui_log("ODIN : PIT flash write failure");
+					odin_pit_loaded = false;
+					odin_pit_size = 0;
+					odin_pit_ensure_loaded();
 					return odin_send_err(-1);
 				}
 				odin_pit_size = valid_sz;
@@ -1815,7 +2133,8 @@ static int odin_handle_pit(const uint32_t *pkt)
 			return odin_send_rsp(ODIN_REQ_PIT, 0);
 
 		default:
-			return odin_send_err(-1);
+			odin_ui_log("PIT unknown subcommand");
+			return 0;
 	}
 }
 
@@ -1825,16 +2144,22 @@ static int odin_handle_xmit(const uint32_t *pkt)
 
 	switch (sub) {
 		case ODIN_XMIT_FLASH:
+		case ODIN_XMIT_FLASH2:
 			odin_flash_reset();
 			odin_seq_received = 0;
+			odin_xmit_mode = sub;
+			odin_expected_part_valid = false;
 			return odin_send_rsp(ODIN_REQ_XMIT, 0);
 
-		case ODIN_XMIT_PART: {
+		case ODIN_XMIT_PART:
+		case ODIN_XMIT_PART2: {
 			uint32_t seq_size = pkt[2];
 			uint32_t padded_size = 0;
 			uint32_t off = 0;
 			uint32_t seq_idx = 0;
 
+			if (seq_size >= ODIN_SEQ_SIZE_LIMIT)
+				return odin_send_err(-1);
 			if (seq_size > 0) {
 				uint32_t parts = (seq_size + odin_file_part_size - 1U) / odin_file_part_size;
 				if (parts > odin_scratch_size / odin_file_part_size)
@@ -1860,8 +2185,9 @@ static int odin_handle_xmit(const uint32_t *pkt)
 		}
 
 		case ODIN_XMIT_END:
+		case ODIN_XMIT_END2:
 			if (odin_handle_xmit_end(pkt) < 0)
-				return odin_send_err(-1);
+				return odin_send_rsp(ODIN_RSP_ERR, odin_last_error ? odin_last_error : ODIN_RSP_ERR);
 			return odin_send_rsp(ODIN_REQ_XMIT, 0);
 
 		default:
@@ -1874,13 +2200,20 @@ static int odin_handle_close(const uint32_t *pkt)
 	uint32_t sub = pkt[1];
 
 	switch (sub) {
-		case ODIN_CLOSE_END:
-			odin_stream_flush(&odin_flash);
+		case ODIN_CLOSE_END: {
+			int rc = odin_stream_flush(&odin_flash);
+
 			odin_flash_reset();
-			odin_session_closed = true;
-			odin_ui_log("SESSION COMPLETE");
+			if (rc < 0) {
+				odin_last_error = (uint32_t)rc;
+				odin_ui_log("SESSION COMPLETE FAILED");
+				odin_ui_set("Transfer failed", "", 0, true);
+				return odin_send_rsp(ODIN_RSP_ERR, odin_last_error);
+			}
+			odin_ui_log("xmit completed");
 			odin_ui_set("Transfer complete", "", 100, false);
 			return odin_send_rsp(ODIN_REQ_CLOSE, 0);
+		}
 
 		case ODIN_CLOSE_REBOOT:
 		case ODIN_CLOSE_REBOOT_DL:
@@ -1902,8 +2235,17 @@ static int odin_handle_close(const uint32_t *pkt)
 			odin_power_off_now();
 			return 0;
 
-		default:
+		case ODIN_CLOSE_DISCONNECT:
+			odin_stream_flush(&odin_flash);
+			odin_flash_reset();
+			odin_session_closed = true;
+			odin_ui_log("change protocol..");
+			odin_ui_set("Transfer complete", "", 100, false);
 			return odin_send_rsp(ODIN_REQ_CLOSE, 0);
+
+		default:
+			odin_ui_log("undefined data request");
+			return 0;
 	}
 }
 
@@ -1924,7 +2266,7 @@ void odin_session_loop(void)
 		if (r == 0)
 			continue;
 
-		if (odin_at_len == 0 && r >= 4 && (unsigned)r < ODIN_PKT_SIZE &&
+		if (odin_at_len == 0 && r >= 4 &&
 		    memcmp(odin_pkt_buf, "ODIN", 4) == 0) {
 			memcpy(odin_tx_chunk, "LOKE", 4);
 			if (odin_usb_write(odin_tx_chunk, 4) < 0)
@@ -1937,19 +2279,50 @@ void odin_session_loop(void)
 			continue;
 		}
 
-		if (odin_at_len == 0 && r >= 4 && (unsigned)r < ODIN_PKT_SIZE &&
+		if (odin_at_len == 0 && r >= 4 &&
 		    memcmp(odin_pkt_buf, "DVIF", 4) == 0) {
 			odin_handle_dvif();
 			odin_ui_log("DVIF query");
 			odin_ui_set("Device Info Sent", "", -1, false);
 			continue;
 		}
+		if (odin_at_len == 0 && r >= 6 &&
+		    memcmp(odin_pkt_buf, "SECCMD", 6) == 0) {
+			if (odin_plat_has_sec_cmd()) {
+				int reply_len = odin_plat_sec_cmd_exec((const char *)odin_pkt_buf,
+					(uint32_t)r, odin_at_tx_buf, sizeof(odin_at_tx_buf));
 
-		if ((unsigned)r < ODIN_PKT_SIZE &&
-		    (!session_active ||
-		     (odin_at_len == 0 && r >= 2 &&
-		      (odin_pkt_buf[0] == 'A' || odin_pkt_buf[0] == 'a') &&
-		      (odin_pkt_buf[1] == 'T' || odin_pkt_buf[1] == 't')))) {
+				if (reply_len > 0)
+					odin_usb_write(odin_at_tx_buf, (unsigned)reply_len);
+			}
+			odin_ui_log("SECCMD");
+			continue;
+		}
+
+		if (odin_at_len == 0 && r >= 10 &&
+		    memcmp(odin_pkt_buf, "USERUPLOAD", 10) == 0) {
+			odin_ui_log("USERUPLOAD");
+			continue;
+		}
+
+		if (odin_at_len == 0 && r >= 11 &&
+		    memcmp(odin_pkt_buf, "AT+ENGMODES", 11) == 0) {
+			if (odin_handle_engmodes((uint32_t)r)) {
+				session_active = 1;
+				odin_session_closed = false;
+			}
+			continue;
+		}
+
+		if ((!session_active &&
+		     ((unsigned)r < ODIN_PKT_SIZE ||
+		      (odin_at_len == 0 && r >= 2 &&
+		       (odin_pkt_buf[0] == 'A' || odin_pkt_buf[0] == 'a') &&
+		       (odin_pkt_buf[1] == 'T' || odin_pkt_buf[1] == 't')))) ||
+		    (session_active && (unsigned)r < ODIN_PKT_SIZE &&
+		     odin_at_len == 0 && r >= 2 &&
+		     (odin_pkt_buf[0] == 'A' || odin_pkt_buf[0] == 'a') &&
+		     (odin_pkt_buf[1] == 'T' || odin_pkt_buf[1] == 't'))) {
 			session_active = 0;
 			if (odin_at_feed(odin_pkt_buf, r) < 0)
 				break;
@@ -1959,11 +2332,6 @@ void odin_session_loop(void)
 		if (!session_active)
 			continue;
 
-		if ((unsigned)r < ODIN_PKT_SIZE) {
-			if (odin_usb_read_exact(odin_pkt_buf + r, ODIN_PKT_SIZE - (unsigned)r) !=
-			    (int)(ODIN_PKT_SIZE - (unsigned)r))
-				break;
-		}
 
 		{
 			const uint32_t *pkt = (const uint32_t *)odin_pkt_buf;
@@ -1982,8 +2350,12 @@ void odin_session_loop(void)
 				case ODIN_REQ_CLOSE:
 					rc = odin_handle_close(pkt);
 					break;
+				case ODIN_REQ_DDP:
+					rc = odin_handle_ddp(pkt);
+					break;
 				default:
-					rc = odin_send_err(-1);
+					odin_ui_log("undefined request id");
+					rc = 0;
 					break;
 			}
 
